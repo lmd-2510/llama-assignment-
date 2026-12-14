@@ -43,8 +43,8 @@ class RMSNorm(torch.nn.Module):
         Returns:
             torch.Tensor: The normalized tensor.
         """
-        # todo
-        raise NotImplementedError
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        
 
     def forward(self, x):
         """
@@ -93,8 +93,11 @@ class Attention(nn.Module):
         Make sure to use attention_dropout (self.attn_dropout) on the computed
         attention matrix before applying it to the value tensor.
         '''
-        # todo
-        raise NotImplementedError
+        _, _, seqlen, head_dim = query.shape
+        scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(head_dim)
+        attn = F.softmax(scores.float(), dim=-1).type_as(query)
+        attn = self.attn_dropout(attn)
+        return torch.matmul(attn, value)
 
     def forward(
         self,
@@ -196,8 +199,9 @@ class LlamaLayer(nn.Module):
         5) add a residual connection from the unnormalized self-attention output to the
            output of the feed-forward network
         '''
-        # todo
-        raise NotImplementedError
+        h = x + self.attention(self.attention_norm(x))
+        out = h + self.feed_forward(self.ffn_norm(h))
+        return out
 
 class Llama(LlamaPreTrainedModel):
     def __init__(self, config: LlamaConfig):
