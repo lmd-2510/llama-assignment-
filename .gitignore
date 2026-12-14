@@ -1,0 +1,13 @@
+# Pretrained weights (download separately, ~170MB)
+*.pt
+
+# Finetuned checkpoints
+*.pt.*
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Submission zip
+*.zip
