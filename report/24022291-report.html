@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Báo cáo Min-Llama — Lê Minh Đức — 24022291</title>
+<style>
+  @page { size: A4; margin: 16mm 17mm 15mm 17mm; }
+  body { font-family: "Times New Roman", Times, serif; font-size: 10.6pt; line-height: 1.32; color: #111; margin: 0; }
+  h1 { font-size: 15pt; text-align: center; margin: 0 0 2pt 0; }
+  .meta { text-align: center; font-size: 10pt; margin-bottom: 8pt; color: #333; }
+  h2 { font-size: 11.6pt; margin: 9pt 0 3pt 0; border-bottom: 0.6pt solid #999; padding-bottom: 1pt; }
+  p { margin: 0 0 4pt 0; text-align: justify; }
+  ul, ol { margin: 0 0 4pt 0; padding-left: 16pt; }
+  li { margin-bottom: 1.5pt; text-align: justify; }
+  table { border-collapse: collapse; margin: 3pt auto 3pt auto; font-size: 9.8pt; }
+  th, td { border: 0.6pt solid #888; padding: 1.8pt 6pt; text-align: center; }
+  th { background: #eee; }
+  td.l, th.l { text-align: left; }
+  .cap { text-align: center; font-size: 9.2pt; color: #333; margin: 0 0 5pt 0; }
+  code { font-family: Consolas, "Courier New", monospace; font-size: 8.9pt; }
+  pre { font-family: Consolas, "Courier New", monospace; font-size: 8.2pt; background: #f5f5f5; border: 0.5pt solid #ccc; padding: 3pt 5pt; margin: 2pt 0 4pt 0; white-space: pre-wrap; word-break: break-all; }
+  b.best { font-weight: bold; }
+  .refs li { font-size: 9.3pt; margin-bottom: 0.5pt; }
+</style>
+</head>
+<body>
+
+<h1>Bài tập Min-Llama: cài đặt Llama2 thu nhỏ và cải tiến suy luận/fine-tuning</h1>
+<div class="meta">Lê Minh Đức — MSSV 24022291 — Trường Đại học Công nghệ, ĐHQGHN (UET-VNU)</div>
+
+<h2>1. Phần bắt buộc</h2>
+<p>Đã cài đặt đầy đủ các thành phần còn thiếu: <code>RMSNorm</code>, scaled dot-product attention, <code>LlamaLayer</code>, RoPE, sinh văn bản bằng temperature sampling, <code>AdamW</code> (bias correction dạng "efficient", weight decay có nhân learning rate) và bộ phân loại <code>LlamaEmbeddingClassifier</code>. Cả ba bài kiểm tra <code>sanity_check.py</code>, <code>rope_test.py</code>, <code>optimizer_test.py</code> đều qua. Văn bản sinh ra ở temperature 0 và 1 là tiếng Anh đúng ngữ pháp, mang văn phong truyện thiếu nhi (do mô hình được huấn luyện trên TinyStories). Kết quả (seed mặc định 1337, các lệnh và tham số giữ nguyên như README):</p>
+<table>
+  <tr><th class="l">Thiết lập</th><th>SST dev</th><th>SST test</th><th>CFIMDB dev</th></tr>
+  <tr><td class="l">Zero-shot prompting (tham khảo)</td><td>0.213 (0.213)</td><td>0.224 (0.224)</td><td>0.502 (0.498)</td></tr>
+  <tr><td class="l">Fine-tuning (tham khảo)</td><td>0.410 (0.414)</td><td>0.393 (0.418)</td><td>0.857 (0.800)</td></tr>
+</table>
+<p class="cap">Bảng 1. Kết quả phần bắt buộc; số trong ngoặc là kết quả tham khảo của đề bài.</p>
+
+<h2>2. Phần nâng cao: các vấn đề phát hiện trong pipeline gốc</h2>
+<ol>
+  <li><b>Không có causal mask.</b> Llama được pretrain theo kiểu tự hồi quy (token <i>i</i> chỉ nhìn token 0..<i>i</i>), nhưng attention của bản tham khảo cho mọi token nhìn cả các token phía sau. Mô hình vì vậy bị dùng khác với lúc huấn luyện. (Để <code>sanity_check.py</code> vẫn khớp, phần bắt buộc giữ nguyên hành vi này.)</li>
+  <li><b>Đọc biểu diễn ở token đệm.</b> Các câu trong batch được đệm bên phải, nhưng cả bộ phân loại lẫn zero-shot đều lấy hidden state/logit ở vị trí cuối cùng <code>[:, -1]</code>. Đo trên tập train với kích thước batch mặc định, <b>98,7%</b> câu SST và <b>89,9%</b> review CFIMDB bị đọc tại một token đệm thay vì token thật cuối cùng.</li>
+  <li><b>Dấu cách thừa trong prompt zero-shot.</b> Prompt kết thúc bằng <code>"This movie is "</code>; tokenizer SentencePiece sinh thêm một token <code>▁</code> riêng ở cuối, trong khi các từ nhãn đều đã mang dấu cách ở đầu (<code>▁good</code>, <code>▁bad</code>, ...). Mô hình bị yêu cầu dự đoán một chuỗi token hiếm gặp.</li>
+</ol>
+
+<h2>3. Phương pháp</h2>
+<ul>
+  <li><b>(A) Sửa suy luận: causal mask + lấy token thật cuối cùng.</b> Thêm cờ <code>causal</code> cho attention (mặc định tắt; bật bằng <code>Llama.set_causal(True)</code>) và hàm <code>last_token_hidden</code> lấy hidden state tại vị trí <code>độ dài thật − 1</code> của từng câu. Với right-padding và causal mask, token thật không bao giờ nhìn thấy token đệm nên không cần thêm padding mask. Áp dụng cho zero-shot (<code>--option prompt_advanced</code>, kèm bỏ dấu cách thừa ở prompt) và fine-tuning (<code>--option finetune_advanced</code>: giữ nguyên head tuyến tính và dropout như bản gốc).</li>
+  <li><b>(B) Contextual calibration</b> [Zhao et al., 2021] cho zero-shot (<code>--calibrate</code>): ước lượng độ thiên vị nhãn của mô hình bằng các đầu vào không mang nội dung ("N/A", "", "[MASK]") ghép cùng prompt, rồi chia xác suất nhãn cho độ thiên vị này và chuẩn hoá lại.</li>
+  <li><b>(C) Prompt-based fine-tuning</b> [Gao et al., 2021] (<code>--option finetune_prompt</code>): ghép câu với prompt <code>"Is this movie ...? This movie is"</code> và fine-tune toàn bộ mô hình, dùng chính LM head đã pretrain để chấm các từ nhãn (softmax giới hạn trên các token nhãn) thay vì thêm head phân loại mới. Có dùng (A).</li>
+</ul>
+
+<h2>4. Thiết lập thí nghiệm</h2>
+<p>Huấn luyện trên GPU của Kaggle, giữ nguyên siêu tham số của đề cho mọi phương pháp: 5 epoch, lr 2e-5, batch 80 (SST) / 10 (CFIMDB), AdamW tự cài, chọn checkpoint theo dev accuracy tốt nhất. Mỗi cấu hình fine-tuning chạy với 3 seed (1337, 42, 7), báo cáo trung bình ± độ lệch chuẩn. Zero-shot là tất định nên chạy một lần. Tập test CFIMDB không có nhãn thật nên không báo cáo.</p>
+
+<h2>5. Kết quả</h2>
+<table>
+  <tr><th class="l">Fine-tuning (3 seed)</th><th>SST dev</th><th>SST test</th><th>CFIMDB dev</th></tr>
+  <tr><td class="l">Baseline (<code>finetune</code>)</td><td>0.405 ± 0.011</td><td>0.403 ± 0.007</td><td>0.854 ± 0.010</td></tr>
+  <tr><td class="l">(A) causal mask + token thật cuối</td><td><b>0.431 ± 0.009</b></td><td><b>0.431 ± 0.007</b></td><td><b>0.939 ± 0.009</b></td></tr>
+  <tr><td class="l">(C) prompt-based fine-tuning (+A)</td><td>0.426 ± 0.006</td><td>0.411 ± 0.006</td><td>0.928 ± 0.007</td></tr>
+</table>
+<p class="cap">Bảng 2. Fine-tuning. Mức tăng so với baseline của (A): +2,6 điểm (SST dev), +2,8 điểm (SST test), +8,5 điểm (CFIMDB dev).</p>
+<table>
+  <tr><th class="l">Zero-shot</th><th>SST dev</th><th>CFIMDB dev</th></tr>
+  <tr><td class="l">Bản gốc (<code>prompt</code>)</td><td>0.213</td><td>0.502</td></tr>
+  <tr><td class="l">(A) + bỏ dấu cách thừa</td><td><b>0.255</b></td><td><b>0.539</b></td></tr>
+  <tr><td class="l">(A) + (B) calibration</td><td>0.241</td><td>0.502</td></tr>
+</table>
+<p class="cap">Bảng 3. Zero-shot prompting.</p>
+<p><b>Nhận xét.</b> (A) cho cải thiện lớn nhất và ổn định: ở cả hai bộ dữ liệu, cả 3 seed của (A) đều cao hơn mọi seed của baseline, và mức tăng lớn hơn nhiều so với độ lệch chuẩn giữa các seed. Mức tăng trên CFIMDB (+8,5) lớn hơn SST (+2,6) dù tỉ lệ đọc nhầm token đệm của CFIMDB thấp hơn. Giả thuyết đặt ra là với review dài (trung bình khoảng 236 token so với 27 token ở SST), việc bỏ causal mask làm biểu diễn lệch khỏi phân phối lúc pretrain nhiều hơn. Thí nghiệm này chưa tách riêng đóng góp của causal mask và của cách lấy token, nên đây vẫn là giả thuyết. (C) cũng vượt baseline nhưng không hơn (A); có thể do LM head của một mô hình chỉ học truyện thiếu nhi mang ít tri thức về đánh giá phim. Ở zero-shot, (A) cải thiện vừa phải. Calibration (B) không giúp: trên CFIMDB, mô hình sau calibration dự đoán cả 245 review là "bad" (0.502 chính là tỉ lệ của lớp này). Điều này cho thấy hạn chế chính của mô hình 42M tham số là thiếu tri thức về miền phim ảnh, chứ không chỉ là thiên vị nhãn.</p>
+<p><b>Kết quả nộp.</b> Các file <code>*-advanced-output.txt</code> lấy từ phương pháp (A) với seed mặc định 1337 (SST dev 0.419 / test 0.425; CFIMDB dev 0.935). Log và kết quả từng seed nằm trong thư mục <code>experiments/</code>. Các lệnh bắt buộc, giá trị mặc định và kết quả phần bắt buộc giữ nguyên.</p>
+
+<h2>6. Lệnh chạy lại</h2>
+<pre>python run_llama.py --option finetune_advanced --epochs 5 --lr 2e-5 --batch_size 80 --train data/sst-train.txt --dev data/sst-dev.txt --test data/sst-test.txt --label-names data/sst-label-mapping.json --dev_out sst-dev-advanced-output.txt --test_out sst-test-advanced-output.txt [--use_gpu]
+python run_llama.py --option finetune_advanced --epochs 5 --lr 2e-5 --batch_size 10 --train data/cfimdb-train.txt --dev data/cfimdb-dev.txt --test data/cfimdb-test.txt --label-names data/cfimdb-label-mapping.json --dev_out cfimdb-dev-advanced-output.txt --test_out cfimdb-test-advanced-output.txt [--use_gpu]</pre>
+<p>Thay <code>finetune_advanced</code> bằng <code>finetune_prompt</code> để chạy (C); zero-shot nâng cao dùng <code>--option prompt_advanced [--calibrate]</code> với cùng tham số như lệnh prompting của đề; thêm <code>--seed</code> để đổi seed. Lưu ý: trên PyTorch ≥ 2.6, <code>torch.load</code> trong <code>run_llama.py</code> đã được thêm <code>weights_only=False</code> để nạp lại checkpoint do chính chương trình lưu.</p>
+
+<h2>Tài liệu tham khảo</h2>
+<ul class="refs">
+  <li>Vaswani et al. (2017). Attention Is All You Need. — Touvron et al. (2023). Llama 2: Open Foundation and Fine-Tuned Chat Models.</li>
+  <li>Su et al. (2021). RoFormer: Enhanced Transformer with Rotary Position Embedding. — Zhang &amp; Sennrich (2019). Root Mean Square Layer Normalization.</li>
+  <li>Kingma &amp; Ba (2014). Adam: A Method for Stochastic Optimization. — Loshchilov &amp; Hutter (2017). Decoupled Weight Decay Regularization.</li>
+  <li>Zhao et al. (2021). Calibrate Before Use: Improving Few-Shot Performance of Language Models.</li>
+  <li>Gao, Fisch &amp; Chen (2021). Making Pre-trained Language Models Better Few-shot Learners (LM-BFF).</li>
+  <li>Mã nguồn khung bài tập: minllama-assignment (CMU CS11-711), dựa trên llama2.c của A. Karpathy.</li>
+</ul>
+
+</body>
+</html>

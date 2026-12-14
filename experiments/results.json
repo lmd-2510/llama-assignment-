@@ -1,0 +1,20 @@
+{
+ "sst-finetune-s1337": 0.41,
+ "sst-finetune-s42": 0.39,
+ "sst-finetune-s7": 0.415,
+ "sst-finetune_advanced-s1337": 0.419,
+ "sst-finetune_advanced-s42": 0.434,
+ "sst-finetune_advanced-s7": 0.439,
+ "sst-finetune_prompt-s1337": 0.425,
+ "sst-finetune_prompt-s42": 0.42,
+ "sst-finetune_prompt-s7": 0.433,
+ "cfimdb-finetune-s1337": 0.857,
+ "cfimdb-finetune-s42": 0.865,
+ "cfimdb-finetune-s7": 0.841,
+ "cfimdb-finetune_advanced-s1337": 0.935,
+ "cfimdb-finetune_advanced-s42": 0.951,
+ "cfimdb-finetune_advanced-s7": 0.931,
+ "cfimdb-finetune_prompt-s1337": 0.935,
+ "cfimdb-finetune_prompt-s42": 0.918,
+ "cfimdb-finetune_prompt-s7": 0.931
+}
