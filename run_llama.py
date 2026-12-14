@@ -10,6 +10,7 @@ from sklearn.metrics import classification_report, f1_score, recall_score, accur
 
 # change it with respect to the original model
 from classifier import LlamaZeroShotClassifier, LlamaEmbeddingClassifier
+from classifier import LlamaZeroShotClassifierAdvanced, LlamaEmbeddingClassifierAdvanced, LlamaPromptFinetuneClassifier
 from llama import Llama, load_pretrained
 from optimizer import AdamW
 from tokenizer import Tokenizer
@@ -130,13 +131,36 @@ def save_model(model, optimizer, args, config, filepath):
 	torch.save(save_info, filepath)
 	print(f"save the model to {filepath}")
 
+# ---------------- helpers ----------------
+def build_prompt_suffix(label_names, strip=False):
+	if len(label_names) == 2:
+		label_name_str = " or ".join(label_names)
+	else:
+		label_name_str = ", ".join(label_names[:-1]) + ", or " + label_names[-1]
+	suffix = f"Is this movie {label_name_str}? This movie is "
+	# bỏ dấu cách cuối: nó tạo ra token "▁" thừa, trong khi từ nhãn đã là "▁good", "▁bad"...
+	return suffix.rstrip() if strip else suffix
+
+def build_classifier(config):
+	if config.option == 'finetune_advanced':
+		return LlamaEmbeddingClassifierAdvanced(config)
+	if config.option == 'finetune_prompt':
+		return LlamaPromptFinetuneClassifier(config)
+	return LlamaEmbeddingClassifier(config)
+
+def get_finetune_prompt_suffix(args):
+	if args.option != 'finetune_prompt':
+		return None
+	return build_prompt_suffix(json.load(open(args.label_names, 'r')), strip=True)
+
 def train(args):
 	device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
 	#### Load data
 	# create the data and its corresponding datasets and dataloader
 	tokenizer = Tokenizer(args.max_sentence_len)
-	train_data, num_labels = create_data(args.train, tokenizer, 'train')
-	dev_data = create_data(args.dev, tokenizer, 'valid')
+	prompt_suffix = get_finetune_prompt_suffix(args)  # None với option gốc
+	train_data, num_labels = create_data(args.train, tokenizer, 'train', prompt_suffix=prompt_suffix)
+	dev_data = create_data(args.dev, tokenizer, 'valid', prompt_suffix=prompt_suffix)
 
 	train_dataset = LlamaDataset(train_data, args)
 	dev_dataset = LlamaDataset(dev_data, args)
@@ -152,11 +176,16 @@ def train(args):
 			  'num_labels': num_labels,
 			  'data_dir': '.',
 			  'option': args.option}
+	if args.option in ('finetune_advanced', 'finetune_prompt'):
+		config['pad_id'] = tokenizer.pad_id
+	if args.option == 'finetune_prompt':
+		label_names = json.load(open(args.label_names, 'r'))
+		config['label_token_ids'] = [tokenizer.encode(l, bos=False, eos=False)[0] for l in label_names]
 
 	config = SimpleNamespace(**config)
 
 	# initialize the Senetence Classification Model
-	model = LlamaEmbeddingClassifier(config)
+	model = build_classifier(config)
 	model = model.to(device)
 
 	lr = args.lr
@@ -271,23 +300,51 @@ def test_with_prompting(args):
 		write_predictions_to_file("dev", args.dev_out, dev_acc, dev_pred, dev_sents)
 		write_predictions_to_file("test", args.test_out, test_acc, test_pred, test_sents)
 
+def test_with_prompting_advanced(args):
+	'''Zero-shot: causal mask + token thật cuối + bỏ dấu cách thừa (+ calibration nếu --calibrate).'''
+	with torch.no_grad():
+		device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
+		tokenizer = Tokenizer(args.max_sentence_len)
+		label_names = json.load(open(args.label_names, 'r'))
+		_, num_labels = create_data(args.train, tokenizer, 'train')
+		config = SimpleNamespace(pretrained_model_path=args.pretrained_model_path, num_labels=num_labels, option=args.option)
+		prompt_suffix = build_prompt_suffix(label_names, strip=True)
+		model = LlamaZeroShotClassifierAdvanced(config, tokenizer, label_names, prompt_suffix, calibrate=args.calibrate)
+		model = model.to(device)
+
+		dev_data = create_data(args.dev, tokenizer, 'valid', eos=False, prompt_suffix=prompt_suffix)
+		dev_dataset = LlamaDataset(dev_data, args, eos=False)
+		dev_dataloader = DataLoader(dev_dataset, shuffle=False, batch_size=args.batch_size, collate_fn=dev_dataset.collate_fn)
+
+		test_data = create_data(args.test, tokenizer, 'test', eos=False, prompt_suffix=prompt_suffix)
+		test_dataset = LlamaDataset(test_data, args, eos=False)
+		test_dataloader = DataLoader(test_dataset, shuffle=False, batch_size=args.batch_size, collate_fn=test_dataset.collate_fn)
+
+		dev_acc, dev_f1, dev_pred, dev_true, dev_sents = model_eval(dev_dataloader, model, device)
+		test_acc, test_f1, test_pred, test_true, test_sents = model_eval(test_dataloader, model, device)
+
+		write_predictions_to_file("dev", args.dev_out, dev_acc, dev_pred, dev_sents)
+		write_predictions_to_file("test", args.test_out, test_acc, test_pred, test_sents)
+
 def test(args):
-	assert args.dev_out.endswith("dev-finetuning-output.txt"), 'For saving finetuning results, please set the dev_out argument as "<dataset>-dev-finetuning-output.txt"'
-	assert args.test_out.endswith("test-finetuning-output.txt"), 'For saving finetuning results, please set the test_out argument as "<dataset>-test-finetuning-output.txt"'
+	if args.option == 'finetune':
+		assert args.dev_out.endswith("dev-finetuning-output.txt"), 'For saving finetuning results, please set the dev_out argument as "<dataset>-dev-finetuning-output.txt"'
+		assert args.test_out.endswith("test-finetuning-output.txt"), 'For saving finetuning results, please set the test_out argument as "<dataset>-test-finetuning-output.txt"'
 	with torch.no_grad():
 		device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
 		saved = torch.load(args.filepath, weights_only=False)
 		config = saved['model_config']
-		model = LlamaEmbeddingClassifier(config)
+		model = build_classifier(config)
 		model.load_state_dict(saved['model'])
 		model = model.to(device)
 		print(f"load model from {args.filepath}")
 		tokenizer = Tokenizer(args.max_sentence_len)
-		dev_data = create_data(args.dev, tokenizer, 'valid')
+		prompt_suffix = get_finetune_prompt_suffix(args)  # None với option gốc
+		dev_data = create_data(args.dev, tokenizer, 'valid', prompt_suffix=prompt_suffix)
 		dev_dataset = LlamaDataset(dev_data, args)
 		dev_dataloader = DataLoader(dev_dataset, shuffle=False, batch_size=args.batch_size, collate_fn=dev_dataset.collate_fn)
 
-		test_data = create_data(args.test, tokenizer, 'test')
+		test_data = create_data(args.test, tokenizer, 'test', prompt_suffix=prompt_suffix)
 		test_dataset = LlamaDataset(test_data, args)
 		test_dataloader = DataLoader(test_dataset, shuffle=False, batch_size=args.batch_size, collate_fn=test_dataset.collate_fn)
 
@@ -309,7 +366,9 @@ def get_args():
 	parser.add_argument("--epochs", type=int, default=5)
 	parser.add_argument("--option", type=str,
 						help='prompt: the Llama parameters are frozen; finetune: Llama parameters are updated',
-						choices=('generate', 'prompt', 'finetune'), default="generate")
+						choices=('generate', 'prompt', 'finetune',
+								 'prompt_advanced', 'finetune_advanced', 'finetune_prompt'), default="generate")
+	parser.add_argument("--calibrate", action='store_true', help="contextual calibration cho prompt_advanced")
 	parser.add_argument("--use_gpu", action='store_true')
 	parser.add_argument("--generated_sentence_low_temp_out", type=str, default="generated-sentence-temp-0.txt")
 	parser.add_argument("--generated_sentence_high_temp_out", type=str, default="generated-sentence-temp-1.txt")
@@ -348,6 +407,11 @@ if __name__ == "__main__":
 
 		# Step 4
 		# Evaluate your model on the dev and test sets
+		test(args)
+	elif args.option == "prompt_advanced":
+		test_with_prompting_advanced(args)
+	elif args.option in ("finetune_advanced", "finetune_prompt"):
+		train(args)
 		test(args)
 	else:
 		raise ValueError(f"Invalid option: {args.option}")
